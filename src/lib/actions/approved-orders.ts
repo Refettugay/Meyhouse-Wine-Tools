@@ -294,6 +294,170 @@ export async function undoVendorOrdered(approvedOrderId: string, vendorName: str
 }
 
 // ---------------------------------------------------------------------------
+// Edit a vendor card (2026-12-01)
+// ---------------------------------------------------------------------------
+// Edit → change qty / unit, remove, add (catalog items only — every line needs
+// an ingredient) → Done saves here. Lines already Ordered also get their
+// 8-week history entry updated, so history matches what was really emailed.
+// Removed lines become REJECTED (kept for the log, hidden everywhere).
+
+export async function searchApprovedItems(q: string) {
+  const session = await requireAuth();
+  const term = typeof q === "string" ? q.trim() : "";
+  if (term.length < 2) return [];
+  const rows = await prisma.ingredient.findMany({
+    where: {
+      organizationId: session.organizationId, isActive: true, archivedAt: null, deletedAt: null,
+      name: { contains: term, mode: "insensitive" },
+    },
+    select: { id: true, name: true, vendor: true, vendorRef: { select: { name: true } } },
+    orderBy: { name: "asc" },
+    take: 12,
+  });
+  return rows.map((r) => ({ id: r.id, name: r.name, vendor: r.vendorRef?.name || r.vendor || null }));
+}
+
+export type VendorEdits = {
+  updates: { id: string; qty: number; unit: "case" | "bottle" }[];
+  removes: string[];
+  adds: { locationId: string; ingredientId: string; qty: number; unit: "case" | "bottle" }[];
+};
+
+const cleanQty = (n: unknown) => {
+  const v = Math.round(Number(n) * 100) / 100;
+  return Number.isFinite(v) && v > 0 && v < 10000 ? v : null;
+};
+const cleanUnit = (u: unknown) => (u === "case" ? "case" : "bottle");
+
+export async function saveVendorEdits(approvedOrderId: string, vendorName: string, edits: VendorEdits) {
+  const session = await requireAuth();
+  if (typeof vendorName !== "string" || !vendorName) return { error: "Vendor missing." };
+  if (!(await myApproved(session, approvedOrderId, ["ACTIVE"]))) return { error: "This approved list changed — refresh the page.", ...(await fresh(session)) };
+  const updates = Array.isArray(edits?.updates) ? edits.updates : [];
+  const removes = new Set(Array.isArray(edits?.removes) ? edits.removes.filter((x) => typeof x === "string") : []);
+  const adds = Array.isArray(edits?.adds) ? edits.adds : [];
+  for (const u of updates) if (cleanQty(u.qty) === null) return { error: "Amounts must be more than 0." };
+  for (const a of adds) if (cleanQty(a.qty) === null) return { error: "Amounts must be more than 0." };
+
+  const now = new Date();
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`select pg_advisory_xact_lock(hashtext(${"ordered:" + approvedOrderId}))`;
+    const items = await tx.orderListItem.findMany({
+      where: { orderList: { approvedOrderId }, status: { not: "REJECTED" } },
+      select: {
+        id: true, ingredientId: true, quantityNeeded: true, unit: true, vendor: true, orderedEventId: true, transferFromLocationId: true,
+        orderList: { select: { id: true, locationId: true } },
+        ingredient: { select: { name: true, casePackSize: true, vendor: true, vendorRef: { select: { name: true } } } },
+      },
+    });
+    const mine = new Map(
+      items
+        .filter((i) => (i.vendor || i.ingredient.vendorRef?.name || i.ingredient.vendor || "No Vendor") === vendorName)
+        .map((i) => [i.id, i]),
+    );
+    const casesOf = (qty: number, unit: string, cps: number | null) =>
+      unit === "case" ? qty : (cps ?? 0) > 1 ? Math.round((qty / cps!) * 1000) / 1000 : null;
+    const logs: Prisma.OrderActivityLogCreateManyInput[] = [];
+
+    // Removes
+    for (const id of removes) {
+      const it = mine.get(id);
+      if (!it) continue;
+      await tx.orderListItem.update({ where: { id }, data: { status: "REJECTED" } });
+      await tx.orderHistoryEntry.deleteMany({ where: { orderListItemId: id } });
+      logs.push(logRow(session, {
+        locationId: it.orderList.locationId, orderListId: it.orderList.id, ingredientId: it.ingredientId, entity: "LINE", action: "edit_remove",
+        oldValue: `${it.quantityNeeded} ${it.unit}`, note: `${vendorName} · removed in Approved orders`,
+      }));
+    }
+
+    // Qty / unit changes
+    for (const u of updates) {
+      const it = mine.get(u.id);
+      if (!it || removes.has(u.id)) continue;
+      const qty = cleanQty(u.qty)!;
+      const unit = cleanUnit(u.unit);
+      if (qty === it.quantityNeeded && unit === it.unit) continue;
+      await tx.orderListItem.update({ where: { id: it.id }, data: { quantityNeeded: qty, unit } });
+      if (it.orderedEventId) {
+        await tx.orderHistoryEntry.updateMany({
+          where: { orderListItemId: it.id },
+          data: { qty, unit, qtyCases: casesOf(qty, unit, it.ingredient.casePackSize) },
+        });
+      }
+      logs.push(logRow(session, {
+        locationId: it.orderList.locationId, orderListId: it.orderList.id, ingredientId: it.ingredientId, entity: "LINE", action: "edit_line",
+        oldValue: `${it.quantityNeeded} ${it.unit}`, newValue: `${qty} ${unit}`, note: `${vendorName} · edited in Approved orders`,
+      }));
+    }
+
+    // Adds — go on this vendor's card. If every line of the vendor was already
+    // Ordered, the new line joins that Ordered tap (and its history) so the card
+    // stays "ordered"; otherwise it waits for the next Ordered tap.
+    if (adds.length > 0) {
+      const left = [...mine.values()].filter((i) => !removes.has(i.id));
+      const allOrdered = left.length > 0 && left.every((i) => i.orderedEventId);
+      const lastEvent = allOrdered
+        ? await tx.orderOrderedEvent.findFirst({ where: { approvedOrderId, vendorName }, orderBy: { orderedAt: "desc" }, select: { id: true } })
+        : null;
+      const lists = new Map(
+        (await tx.orderList.findMany({ where: { approvedOrderId }, select: { id: true, locationId: true } })).map((o) => [o.locationId, o.id]),
+      );
+      const ings = new Map(
+        (await tx.ingredient.findMany({
+          where: { id: { in: adds.map((a) => a.ingredientId) }, organizationId: session.organizationId },
+          select: { id: true, name: true, casePackSize: true },
+        })).map((i) => [i.id, i]),
+      );
+      for (const a of adds) {
+        const orderListId = lists.get(a.locationId);
+        const ing = ings.get(a.ingredientId);
+        if (!orderListId || !ing) continue;
+        const qty = cleanQty(a.qty)!;
+        const unit = cleanUnit(a.unit);
+        const same = left.find((i) =>
+          i.orderList.id === orderListId && i.ingredientId === a.ingredientId && i.unit === unit && !i.transferFromLocationId && i.orderedEventId === (lastEvent?.id ?? null),
+        );
+        if (same) {
+          const newQty = Math.round((same.quantityNeeded + qty) * 100) / 100;
+          await tx.orderListItem.update({ where: { id: same.id }, data: { quantityNeeded: newQty } });
+          if (same.orderedEventId) {
+            await tx.orderHistoryEntry.updateMany({ where: { orderListItemId: same.id }, data: { qty: newQty, qtyCases: casesOf(newQty, unit, ing.casePackSize) } });
+          }
+          same.quantityNeeded = newQty;
+        } else {
+          const created = await tx.orderListItem.create({
+            data: {
+              orderListId, ingredientId: ing.id, vendor: vendorName, quantityNeeded: qty, unit, status: "PENDING",
+              source: "cart", sourceSummary: `Added by ${session.userName || "a manager"} in Approved orders`,
+              orderedEventId: lastEvent?.id ?? null,
+            },
+            select: { id: true },
+          });
+          if (lastEvent) {
+            await tx.orderHistoryEntry.create({
+              data: {
+                organizationId: session.organizationId, locationId: a.locationId, ingredientId: ing.id, businessDate: businessDate(now),
+                qty, unit, qtyCases: casesOf(qty, unit, ing.casePackSize), orderedEventId: lastEvent.id, orderListItemId: created.id, source: "ordered",
+              },
+            });
+          }
+        }
+        logs.push(logRow(session, {
+          locationId: a.locationId, orderListId, ingredientId: ing.id, entity: "LINE", action: "edit_add",
+          newValue: `${qty} ${unit}`, note: `${vendorName} · added in Approved orders`,
+        }));
+      }
+    }
+
+    await syncOrderListStatus(tx, approvedOrderId);
+    if (logs.length > 0) await tx.orderActivityLog.createMany({ data: logs });
+  });
+  revalidate();
+  return { success: true, ...(await fresh(session)) };
+}
+
+// ---------------------------------------------------------------------------
 // Clear all / Order history / Restore
 // ---------------------------------------------------------------------------
 
