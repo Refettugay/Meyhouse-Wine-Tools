@@ -3,6 +3,7 @@
 import { useState } from "react";
 import {
   createVendor,
+  updateVendor,
   deleteVendor,
   createVendorRep,
   updateVendorRep,
@@ -181,9 +182,99 @@ function VendorDetails({
 }) {
   const [addingRep, setAddingRep] = useState(false);
   const [editingRepId, setEditingRepId] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  const [nameDraft, setNameDraft] = useState(vendor.name);
+  const [renameError, setRenameError] = useState("");
+  const [savingName, setSavingName] = useState(false);
+
+  async function saveName(e: React.FormEvent) {
+    e.preventDefault();
+    const next = nameDraft.trim();
+    if (!next) {
+      setRenameError("Name is required");
+      return;
+    }
+    if (next === vendor.name) {
+      setRenaming(false);
+      return;
+    }
+    setSavingName(true);
+    setRenameError("");
+    const result = await updateVendor(vendor.id, { name: next });
+    setSavingName(false);
+    if (result?.error) {
+      setRenameError(result.error);
+    } else {
+      setRenaming(false);
+    }
+  }
 
   return (
     <div className="px-4 pb-4 border-t border-[var(--line)] pt-4">
+      {/* Vendor name */}
+      <div className="mb-4 pb-4 border-b border-[var(--line)]">
+        {renaming ? (
+          <form onSubmit={saveName} className="space-y-2">
+            <label className="text-sm font-medium text-[var(--brand-brown)]">
+              Vendor name
+            </label>
+            <div className="flex gap-2">
+              <input
+                autoFocus
+                value={nameDraft}
+                onChange={(e) => setNameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setNameDraft(vendor.name);
+                    setRenameError("");
+                    setRenaming(false);
+                  }
+                }}
+                className="flex-1 px-3 py-2 bg-[var(--brand-cream)] border border-[var(--line)] rounded-lg text-[var(--brand-brown)] focus:outline-none focus:ring-2 focus:ring-[var(--brand-olive)]"
+              />
+              <button
+                type="submit"
+                disabled={savingName}
+                className="px-4 py-2 bg-[var(--brand-olive)] text-white rounded-lg text-sm font-medium disabled:opacity-60"
+              >
+                {savingName ? "Saving…" : "Save"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNameDraft(vendor.name);
+                  setRenameError("");
+                  setRenaming(false);
+                }}
+                className="px-3 py-2 text-sm text-[var(--ink-muted)] hover:text-[var(--brand-brown)]"
+              >
+                Cancel
+              </button>
+            </div>
+            {renameError && (
+              <p className="text-xs text-red-600">{renameError}</p>
+            )}
+          </form>
+        ) : (
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-xs text-[var(--ink-muted)]">Vendor name</p>
+              <p className="font-medium">{vendor.name}</p>
+            </div>
+            <button
+              onClick={() => {
+                setNameDraft(vendor.name);
+                setRenaming(true);
+              }}
+              className="flex items-center gap-1 text-sm text-[var(--brand-olive)] hover:text-[var(--brand-olive-hover)]"
+            >
+              <Edit className="w-3 h-3" />
+              Rename
+            </button>
+          </div>
+        )}
+      </div>
+
       <div className="mb-3 flex items-center justify-between">
         <h3 className="text-sm font-medium text-[var(--brand-brown)]">Representatives</h3>
         {!addingRep && (

@@ -36,14 +36,46 @@ export async function updateVendor(
   data: { name: string; notes?: string }
 ) {
   const orgId = await getOrganizationId();
-  await prisma.vendor.update({
+  const name = data.name.trim();
+  if (!name) return { error: "Name is required" };
+
+  const current = await prisma.vendor.findFirst({
     where: { id, organizationId: orgId },
-    data: {
-      name: data.name.trim(),
-      notes: data.notes || null,
-    },
+    select: { name: true },
   });
+  if (!current) return { error: "Vendor not found" };
+
+  const clash = await prisma.vendor.findUnique({
+    where: { organizationId_name: { organizationId: orgId, name } },
+    select: { id: true },
+  });
+  if (clash && clash.id !== id) {
+    return { error: "A vendor with this name already exists" };
+  }
+
+  await prisma.$transaction([
+    prisma.vendor.update({
+      where: { id, organizationId: orgId },
+      data: {
+        name,
+        // Only touch notes when the caller passes them.
+        ...(data.notes !== undefined ? { notes: data.notes || null } : {}),
+      },
+    }),
+    // Approved-order cards match "Ordered" stamps by vendor name. Carry the
+    // rename onto still-active approved orders so the stamp doesn't drop off.
+    // Cleared orders / history keep the name they were ordered under.
+    prisma.orderOrderedEvent.updateMany({
+      where: {
+        vendorName: current.name,
+        approvedOrder: { organizationId: orgId, status: "ACTIVE" },
+      },
+      data: { vendorName: name },
+    }),
+  ]);
+
   revalidatePath("/dashboard/vendors");
+  revalidatePath("/dashboard/products");
   return { success: true };
 }
 
