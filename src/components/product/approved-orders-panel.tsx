@@ -7,10 +7,10 @@
 // Edit (2026-12-01): change amounts / units, remove or add lines; Done saves
 // them to the approved list and to the 8-week history of lines already Ordered.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { Check, Copy, RotateCcw, Eye, EyeOff, Pencil, Plus, Minus, X } from "lucide-react";
 import {
-  clearApproved, markVendorOrdered, restoreApproved, saveVendorEdits, searchApprovedItems, undoVendorOrdered, type VendorEdits,
+  clearApproved, markVendorOrdered, restoreApproved, saveVendorEdits, undoVendorOrdered, type VendorEdits,
 } from "@/lib/actions/approved-orders";
 import {
   approvedLineText, groupApproved, shortStore, vendorCopyText,
@@ -97,57 +97,84 @@ function draftToEdits(orig: { locationId: string; lines: ApprovedLineDTO[] }[], 
   };
 }
 
-// "+ Add item": searches the product list (every line needs a real product).
-function AddItemSearch({ vendor, onPick }: { vendor: string; onPick: (it: { id: string; name: string }) => void }) {
+// Product list the page already has (Product Hub), for "+ Add item".
+export type CatalogItem = { id: string; name: string; vendor: string | null; locationIds: string[]; unit: "case" | "bottle" };
+
+const norm = (s: string) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+
+// Instant search, no server trip. Every word typed must appear in the name.
+// This store's inventory first, then this vendor, then word-start matches.
+function searchCatalog(catalog: CatalogItem[], q: string, locationId: string, vendor: string) {
+  const words = norm(q).split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.join("").length < 2) return [];
+  const v = norm(vendor);
+  return catalog
+    .map((c) => {
+      const n = norm(c.name);
+      if (!words.every((w) => n.includes(w))) return null;
+      const inStore = c.locationIds.includes(locationId);
+      const sameVendor = !!c.vendor && norm(c.vendor) === v;
+      const wordStart = words.every((w) => n.startsWith(w) || n.includes(" " + w));
+      return { c, inStore, score: (inStore ? 4 : 0) + (sameVendor ? 2 : 0) + (wordStart ? 1 : 0) };
+    })
+    .filter((x): x is { c: CatalogItem; inStore: boolean; score: number } => x !== null)
+    .sort((a, b) => b.score - a.score || a.c.name.localeCompare(b.c.name))
+    .slice(0, 12);
+}
+
+// "+ Add item": type → products from the list appear right away.
+function AddItemSearch({
+  vendor, locationId, catalog, storeName, onPick,
+}: {
+  vendor: string;
+  locationId: string;
+  catalog: CatalogItem[];
+  storeName: (id: string) => string;
+  onPick: (it: CatalogItem) => void;
+}) {
   const [q, setQ] = useState("");
-  const [res, setRes] = useState<{ id: string; name: string; vendor: string | null }[]>([]);
-  const [loading, setLoading] = useState(false);
-  const seq = useRef(0);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
-  function search(v: string) {
-    setQ(v);
-    if (timer.current) clearTimeout(timer.current);
-    const term = v.trim();
-    const my = ++seq.current;
-    if (term.length < 2) { setRes([]); setLoading(false); return; }
-    setLoading(true);
-    timer.current = setTimeout(async () => {
-      try {
-        const r = await searchApprovedItems(term);
-        if (my === seq.current) setRes(r);
-      } catch {}
-      if (my === seq.current) setLoading(false);
-    }, 250);
-  }
+  const [active, setActive] = useState(0);
+  const res = useMemo(() => searchCatalog(catalog, q, locationId, vendor), [catalog, q, locationId, vendor]);
+  const pick = (it: CatalogItem) => { onPick(it); setQ(""); setActive(0); };
   return (
     <div className="relative mt-1.5">
-      <div className="flex items-center gap-1.5 rounded-lg border border-dashed border-[var(--line)] bg-white px-2">
+      <div className="flex items-center gap-1.5 rounded-lg border border-dashed border-[var(--line)] bg-white px-2 focus-within:border-[var(--brand-olive)] focus-within:border-solid">
         <Plus className="w-3.5 h-3.5 text-[var(--ink-muted)] shrink-0" />
         <input
           value={q}
-          onChange={(e) => search(e.target.value)}
+          onChange={(e) => { setQ(e.target.value); setActive(0); }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") { e.preventDefault(); setActive((a) => Math.min(a + 1, res.length - 1)); }
+            else if (e.key === "ArrowUp") { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)); }
+            else if (e.key === "Enter" && res[active]) { e.preventDefault(); pick(res[active].c); }
+            else if (e.key === "Escape") setQ("");
+          }}
           placeholder="Add item — type a product name"
+          spellCheck={false}
+          autoComplete="off"
           className="w-full py-1.5 text-sm bg-transparent focus:outline-none"
         />
-        {loading && <span className="text-[10px] text-[var(--ink-muted)]">…</span>}
       </div>
       {res.length > 0 && (
-        <ul className="absolute z-20 left-0 right-0 mt-1 max-h-64 overflow-auto rounded-lg border border-[var(--line)] bg-white shadow-lg">
-          {res.map((r) => (
-            <li key={r.id}>
+        <ul className="absolute z-30 left-0 right-0 mt-1 max-h-72 overflow-auto rounded-lg border border-[var(--line)] bg-white shadow-lg">
+          {res.map((r, i) => (
+            <li key={r.c.id}>
               <button
-                onClick={() => { onPick(r); search(""); }}
-                className="w-full text-left px-2.5 py-1.5 text-sm hover:bg-[var(--brand-cream)] flex items-baseline justify-between gap-2"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => pick(r.c)}
+                onMouseEnter={() => setActive(i)}
+                className={`w-full text-left px-2.5 py-1.5 text-sm flex items-baseline justify-between gap-2 ${i === active ? "bg-[var(--brand-cream)]" : ""}`}
               >
-                <span className="text-[var(--brand-brown)]">{r.name}</span>
-                {r.vendor && r.vendor !== vendor && <span className="text-[10px] text-[var(--ink-muted)] shrink-0">{r.vendor}</span>}
+                <span className="text-[var(--brand-brown)]">{r.c.name}</span>
+                <span className="text-[10px] text-[var(--ink-muted)] shrink-0">
+                  {[r.c.vendor && r.c.vendor !== vendor ? r.c.vendor : null, r.inStore ? null : `not in ${storeName(locationId)}`].filter(Boolean).join(" · ")}
+                </span>
               </button>
             </li>
           ))}
         </ul>
       )}
-      {q.trim().length >= 2 && !loading && res.length === 0 && (
+      {q.trim().length >= 2 && res.length === 0 && (
         <div className="mt-1 text-[11px] text-[var(--ink-muted)]">No product found. Add it in the Product Hub first.</div>
       )}
     </div>
@@ -155,7 +182,7 @@ function AddItemSearch({ vendor, onPick }: { vendor: string; onPick: (it: { id: 
 }
 
 function VendorCard({
-  vendor, stores, events, storeName, readOnly, busy, onOrdered, onUndo, onSave,
+  vendor, stores, events, storeName, readOnly, busy, onOrdered, onUndo, onSave, catalog = [],
 }: {
   vendor: string;
   stores: { locationId: string; lines: ApprovedLineDTO[] }[];
@@ -166,6 +193,7 @@ function VendorCard({
   onOrdered?: () => void;
   onUndo?: () => void;
   onSave?: (edits: VendorEdits) => Promise<boolean>;
+  catalog?: CatalogItem[];
 }) {
   const [copied, setCopied] = useState<"ok" | "fail" | null>(null);
   const [draft, setDraft] = useState<DraftStore[] | null>(null);
@@ -194,13 +222,13 @@ function VendorCard({
       ),
     );
   }
-  function addLine(si: number, it: { id: string; name: string }) {
+  function addLine(si: number, it: CatalogItem) {
     setDraft((d) =>
       d && d.map((s, i) =>
         i !== si ? s : {
           ...s,
           lines: [...s.lines, {
-            key: `new-${it.id}-${Date.now()}`, id: null, ingredientId: it.id, name: it.name, qty: 1, unit: "case",
+            key: `new-${it.id}-${Date.now()}`, id: null, ingredientId: it.id, name: it.name, qty: 1, unit: it.unit,
             origQty: null, origUnit: null, ordered: false, transferFor: null,
           }],
         },
@@ -376,7 +404,7 @@ function VendorCard({
                 })}
                 {s.lines.length === 0 && <div className="text-xs text-[var(--ink-muted)]">No lines for this store.</div>}
               </div>
-              <AddItemSearch vendor={vendor} onPick={(it) => addLine(si, it)} />
+              <AddItemSearch vendor={vendor} locationId={s.locationId} catalog={catalog} storeName={storeName} onPick={(it) => addLine(si, it)} />
             </div>
           ))}
         </div>
@@ -411,11 +439,12 @@ function useStoreHelpers(locations: { id: string; name: string }[]) {
 }
 
 export function ApprovedOrdersPanel({
-  approved, locations, onFresh,
+  approved, locations, onFresh, catalog = [],
 }: {
   approved: Approved;
   locations: { id: string; name: string }[];
   onFresh: (f: Fresh) => void;
+  catalog?: CatalogItem[];
 }) {
   const { storeOrder, storeName } = useStoreHelpers(locations);
   const [busy, setBusy] = useState<string | null>(null);
@@ -480,6 +509,7 @@ export function ApprovedOrdersPanel({
             onOrdered={() => run(g.vendor, () => markVendorOrdered(a.id, g.vendor))}
             onUndo={() => run(g.vendor, () => undoVendorOrdered(a.id, g.vendor))}
             onSave={(edits) => run(g.vendor, () => saveVendorEdits(a.id, g.vendor, edits))}
+            catalog={catalog}
           />
         ))}
       </div>

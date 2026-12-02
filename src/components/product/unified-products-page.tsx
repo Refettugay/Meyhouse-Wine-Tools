@@ -21,7 +21,7 @@ import type { ReviewOrder, TransferRow } from "@/lib/order-review-types";
 import { TransfersPanel } from "@/components/product/transfers-panel";
 import { BudgetWidget, type BudgetSummary } from "@/components/product/budget-widget";
 import { OrderCartDrawer } from "@/components/product/order-cart-drawer";
-import { ApprovedOrdersPanel, OrderHistoryPanel } from "@/components/product/approved-orders-panel";
+import { ApprovedOrdersPanel, OrderHistoryPanel, type CatalogItem } from "@/components/product/approved-orders-panel";
 import { approveCart } from "@/lib/actions/approved-orders";
 import { cartClear, cartHeartbeat, cartSetDesktopCounts, type DesktopCount } from "@/lib/actions/order-cart";
 import type { ApprovedOrderDTO, Cart86DTO, CartLineDTO, CartRequestDTO, CartViewer } from "@/lib/order-cart-types";
@@ -566,6 +566,16 @@ export function UnifiedProductsPage({
       ? serverProducts
       : serverProducts.map((p) => (productPatches[p.id] ? { ...p, ...productPatches[p.id] } : p))),
     [serverProducts, productPatches],
+  );
+  // Approved orders → Edit → "+ Add item" searches this list (instant, no server trip).
+  const orderCatalog = useMemo<CatalogItem[]>(
+    () => products
+      .filter((p) => !p.archivedAt)
+      .map((p) => ({
+        id: p.id, name: p.name, vendor: p.vendor, locationIds: p.locationIds,
+        unit: effectiveOrderUnit(p) === "BOTTLE" ? ("bottle" as const) : ("case" as const),
+      })),
+    [products],
   );
   useEffect(() => {
     setProductPatches((prev) => {
@@ -4381,7 +4391,7 @@ export function UnifiedProductsPage({
           <div className="min-w-0">
 
             {ORDER_CART_FLOW && orderView === "approved" ? (
-              <ApprovedOrdersPanel approved={approvedData} locations={locations} onFresh={applyFresh} />
+              <ApprovedOrdersPanel approved={approvedData} locations={locations} onFresh={applyFresh} catalog={orderCatalog} />
             ) : ORDER_CART_FLOW && orderView === "history" ? (
               <OrderHistoryPanel approved={approvedData} locations={locations} onFresh={applyFresh} onRestored={() => setOrderView("approved")} />
             ) : orderView === "review" ? (

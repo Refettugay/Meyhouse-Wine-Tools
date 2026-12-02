@@ -296,26 +296,10 @@ export async function undoVendorOrdered(approvedOrderId: string, vendorName: str
 // ---------------------------------------------------------------------------
 // Edit a vendor card (2026-12-01)
 // ---------------------------------------------------------------------------
-// Edit → change qty / unit, remove, add (catalog items only — every line needs
-// an ingredient) → Done saves here. Lines already Ordered also get their
+// Edit → change qty / unit, remove, add (Product Hub items only — every line
+// needs an ingredient) → Done saves here. Lines already Ordered also get their
 // 8-week history entry updated, so history matches what was really emailed.
 // Removed lines become REJECTED (kept for the log, hidden everywhere).
-
-export async function searchApprovedItems(q: string) {
-  const session = await requireAuth();
-  const term = typeof q === "string" ? q.trim() : "";
-  if (term.length < 2) return [];
-  const rows = await prisma.ingredient.findMany({
-    where: {
-      organizationId: session.organizationId, isActive: true, archivedAt: null, deletedAt: null,
-      name: { contains: term, mode: "insensitive" },
-    },
-    select: { id: true, name: true, vendor: true, vendorRef: { select: { name: true } } },
-    orderBy: { name: "asc" },
-    take: 12,
-  });
-  return rows.map((r) => ({ id: r.id, name: r.name, vendor: r.vendorRef?.name || r.vendor || null }));
-}
 
 export type VendorEdits = {
   updates: { id: string; qty: number; unit: "case" | "bottle" }[];
